@@ -10,9 +10,30 @@ android {
         applicationId = "pe.sendloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        versionCode = 2
+        versionName = "1.1"
+    }
+    // Clave de pruebas compartida: así todas las compilaciones llevan la misma
+    // firma y se instalan una encima de otra. No sirve para publicar en Play Store.
+    signingConfigs {
+        create("fija") {
+            storeFile = file("sendloader.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fija") }
+        getByName("release") { signingConfig = signingConfigs.getByName("fija") }
+    }
+    // Un APK por arquitectura, con la mitad del peso
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+        }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions {
