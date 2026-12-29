@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -11,6 +12,7 @@ import android.widget.*
 import androidx.core.content.FileProvider
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.util.UUID
@@ -27,8 +29,10 @@ class MainActivity : Activity() {
     private lateinit var estado: TextView
     private lateinit var boton: Button
     private lateinit var actualizar: Button
+    private lateinit var sesion: Button
 
     private var tarea: String? = null
+    @Volatile private var cancelada: String? = null
     private var video: File? = null
     private var visible = false
     private var compartirPendiente = false
@@ -58,7 +62,7 @@ class MainActivity : Activity() {
             maxLines = 3
         }
         calidad = selector("calidad", calidades.map { if (it == 0) "Máxima" else "${it}p" })
-        formato = selector("formato", listOf("MP4 (recomendado)", "MKV", "WebM"))
+        formato = selector("formato", listOf("MP4", "MKV", "WebM"))
         barra = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -66,21 +70,33 @@ class MainActivity : Activity() {
         estado = TextView(this)
         boton = Button(this).apply { text = "Descargar y compartir" }
         actualizar = Button(this).apply { text = "Actualizar descargador" }
+        sesion = Button(this)
 
-        listOf(cabecera, enlace, fila("Calidad", calidad), fila("Formato", formato), barra, estado, boton, actualizar).forEach { caja.addView(it) }
+        listOf(cabecera, enlace, fila("Calidad", calidad), fila("Formato", formato), barra, estado, boton, actualizar, sesion).forEach { caja.addView(it) }
         setContentView(ScrollView(this).apply { addView(caja) })
 
         boton.setOnClickListener {
             val id = tarea
             when {
                 id != null -> {
+                    cancelada = id
                     YoutubeDL.getInstance().destroyProcessById(id)
-                    estado.text = "Cancelando..."
+                    mostrar("Cancelando...")
                 }
                 else -> descargar()
             }
         }
         actualizar.setOnClickListener { actualizarMotor() }
+        sesion.setOnClickListener {
+            if (SesionInstagram.abierta()) {
+                SesionInstagram.cerrar()
+                sesion.text = "Iniciar sesión en Instagram"
+                mostrar("Sesión de Instagram cerrada.")
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(this, SesionInstagram::class.java), PEDIR_SESION)
+            }
+        }
 
         if (intent.action == Intent.ACTION_SEND) {
             enlace.setText(extraerUrl(intent.getStringExtra(Intent.EXTRA_TEXT)) ?: "")
@@ -120,10 +136,35 @@ class MainActivity : Activity() {
         FFmpeg.getInstance().init(applicationContext)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(pedido: Int, resultado: Int, datos: Intent?) {
+        if (pedido != PEDIR_SESION || resultado != RESULT_OK) return
+        val url = extraerUrl(enlace.text.toString())
+        if (tarea == null && url != null && esInstagram(url)) descargar()
+        else mostrar("Sesión de Instagram iniciada.")
+    }
+
+    private fun esInstagram(url: String) =
+        Uri.parse(url).host.orEmpty().let { it == "instagram.com" || it.endsWith(".instagram.com") }
+
+    /** Muestra un mensaje. Si hay detalle técnico, aparece al tocarlo. */
+    private fun mostrar(texto: String, detalle: String? = null) {
+        estado.text = if (detalle == null) texto else "$texto\n\nToca aquí para ver el detalle."
+        estado.setOnClickListener(if (detalle == null) null else View.OnClickListener { mostrar(detalle) })
+    }
+
+    /** Las redes cambian seguido: un descargador viejo deja de funcionar. Devuelve true si cambió. */
+    private fun ponerAlDia(): Boolean {
+        val cambio = YoutubeDL.getInstance()
+            .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+        getPreferences(MODE_PRIVATE).edit().putLong("actualizado", System.currentTimeMillis()).apply()
+        return cambio == YoutubeDL.UpdateStatus.DONE
+    }
+
     private fun descargar() {
         val url = extraerUrl(enlace.text.toString())
         if (url == null) {
-            estado.text = "No encuentro un enlace válido."
+            mostrar("No encuentro un enlace válido.")
             return
         }
         val limite = calidades[calidad.selectedItemPosition]
@@ -134,13 +175,20 @@ class MainActivity : Activity() {
         compartirPendiente = false
         boton.text = "Cancelar"
         actualizar.isEnabled = false
+        sesion.isEnabled = false
         barra.visibility = View.VISIBLE
         barra.isIndeterminate = true
-        estado.text = "Preparando... (la primera vez tarda más)"
+        mostrar("Preparando... (la primera vez tarda más)")
 
+        val instagram = esInstagram(url)
+        val cookies = File(cacheDir, "cookies-$id.txt")
         thread {
             val resultado = runCatching {
                 prepararMotor()
+                val ultima = getPreferences(MODE_PRIVATE).getLong("actualizado", 0)
+                val reciente = System.currentTimeMillis() - ultima < 24 * 60 * 60 * 1000
+                // Sin conexión con GitHub se sigue con el descargador que haya
+                if (!reciente) runCatching { ponerAlDia() }
                 val raiz = File(cacheDir, "videos")
                 // Borra descargas de hace más de un día
                 val ayer = System.currentTimeMillis() - 24 * 60 * 60 * 1000
@@ -164,38 +212,55 @@ class MainActivity : Activity() {
                         addOption("--merge-output-format", tipo)
                         addOption("--remux-video", tipo)
                     }
+                    if (instagram && SesionInstagram.abierta()) {
+                        cookies.writeText(cookiesNetscape(".instagram.com", SesionInstagram.cookies()))
+                        addOption("--cookies", cookies.absolutePath)
+                        addOption("--user-agent", SesionInstagram.navegador(applicationContext))
+                    }
                     addOption("-o", "${carpeta.absolutePath}/video_%(id).50s.%(ext)s")
                 }
-                YoutubeDL.getInstance().execute(pedido, id) { avance, _, _ ->
+                fun ejecutar() = YoutubeDL.getInstance().execute(pedido, id) { avance, _, _ ->
                     runOnUiThread {
                         if (tarea == id && avance >= 0) {
                             barra.isIndeterminate = false
                             barra.progress = avance.toInt()
-                            estado.text = "Descargando ${avance.toInt()}%"
+                            mostrar("Descargando ${avance.toInt()}%")
                         }
                     }
+                }
+                check(cancelada != id)
+                try {
+                    ejecutar()
+                } catch (e: YoutubeDLException) {
+                    // Quizá salió una versión nueva hoy: si la hay, se intenta una vez más
+                    if (cancelada == id || !reciente || !runCatching { ponerAlDia() }.getOrDefault(false)) throw e
+                    check(cancelada != id)
+                    ejecutar()
                 }
                 carpeta.listFiles()?.filter { it.extension in formatos }?.maxByOrNull { it.length() }
                     ?: error("No se generó ningún video.")
             }
-            runOnUiThread { terminar(resultado, tipo) }
+            cookies.delete()
+            runOnUiThread { terminar(resultado, tipo, id, instagram) }
         }
     }
 
-    private fun terminar(resultado: Result<File>, tipo: String) {
+    private fun terminar(resultado: Result<File>, tipo: String, id: String, instagram: Boolean) {
         tarea = null
         barra.visibility = View.GONE
         actualizar.isEnabled = true
+        sesion.isEnabled = true
         boton.text = "Descargar y compartir"
         resultado.onSuccess {
             video = it
             val aviso = if (it.extension == tipo) ""
                 else " Esta red no ofrece ${tipo.uppercase()}, así que se guardó en ${it.extension.uppercase()}."
-            estado.text = "Listo (${it.length() / 1_000_000} MB).$aviso"
+            mostrar("Listo (${it.length() / 1_000_000} MB).$aviso")
             if (visible) compartir() else compartirPendiente = true
         }.onFailure {
-            estado.text = if (it is YoutubeDL.CanceledException) "Cancelado."
-            else "Error: ${it.message?.takeLast(600)}"
+            val error = it.message.orEmpty()
+            if (cancelada == id || it is YoutubeDL.CanceledException) mostrar("Cancelado.")
+            else mostrar(explicarError(error, instagram, SesionInstagram.abierta()), error.takeLast(600))
         }
     }
 
@@ -219,18 +284,20 @@ class MainActivity : Activity() {
     private fun actualizarMotor() {
         boton.isEnabled = false
         actualizar.isEnabled = false
-        estado.text = "Actualizando..."
+        sesion.isEnabled = false
+        mostrar("Actualizando...")
         thread {
             val resultado = runCatching {
                 prepararMotor()
-                YoutubeDL.getInstance()
-                    .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                ponerAlDia()
             }
             runOnUiThread {
                 boton.isEnabled = true
                 actualizar.isEnabled = true
-                estado.text = if (resultado.isSuccess) "Descargador al día."
-                else "No se pudo actualizar: ${resultado.exceptionOrNull()?.message}"
+                sesion.isEnabled = true
+                if (resultado.isSuccess) mostrar("Descargador al día.")
+                else mostrar("No se pudo actualizar. Revisa tu conexión.",
+                    resultado.exceptionOrNull()?.message)
             }
         }
     }
@@ -238,6 +305,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         visible = true
+        sesion.text = if (SesionInstagram.abierta()) "Cerrar sesión de Instagram"
+            else "Iniciar sesión en Instagram"
         if (compartirPendiente) compartir()
     }
 
@@ -249,5 +318,9 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         tarea?.let { YoutubeDL.getInstance().destroyProcessById(it) }
         super.onDestroy()
+    }
+
+    private companion object {
+        const val PEDIR_SESION = 1
     }
 }

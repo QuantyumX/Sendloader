@@ -10,8 +10,8 @@ android {
         applicationId = "pe.sendloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
     // Clave de pruebas compartida: así todas las compilaciones llevan la misma
     // firma y se instalan una encima de otra. No sirve para publicar en Play Store.
@@ -48,4 +48,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    testImplementation("junit:junit:4.13.2")
 }
