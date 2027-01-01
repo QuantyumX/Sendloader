@@ -10,8 +10,8 @@ android {
         applicationId = "pe.sendloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
     // Clave de pruebas compartida: así todas las compilaciones llevan la misma
     // firma y se instalan una encima de otra. No sirve para publicar en Play Store.

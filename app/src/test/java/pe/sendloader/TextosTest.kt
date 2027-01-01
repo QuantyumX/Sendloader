@@ -24,4 +24,20 @@ class TextosTest {
 
     @Test fun sinConexion() = assertTrue(
         explicarError("Failed to resolve host; login", true, false).startsWith("No hay conexión"))
+
+    @Test fun nombres() {
+        assertEquals("Mi video a b", nombreLimpio("  Mi video: a/b.MP4 "))
+        assertEquals("canción ñ 1.5", nombreLimpio("canción ñ 1.5"))
+        assertEquals("", nombreLimpio(" ../ "))
+        assertEquals(80, nombreLimpio("x".repeat(200)).length)
+    }
+
+    @Test fun enlacesCortosDeFacebook() {
+        assertTrue(esEnlaceCorto("https://www.facebook.com/share/r/1AbC/?mibextid=x"))
+        assertTrue(esEnlaceCorto("https://fb.watch/abc/"))
+        assertTrue(!esEnlaceCorto("https://www.facebook.com/reel/123"))
+        assertTrue(!esEnlaceCorto("https://malfacebook.com/share/r/1"))
+        assertEquals("https://www.facebook.com/reel/123/?a=b",
+            destinoReal("https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Freel%2F123%2F%3Fa%3Db&x=1"))
+    }
 }

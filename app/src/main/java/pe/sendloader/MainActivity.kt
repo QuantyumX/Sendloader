@@ -1,11 +1,15 @@
 package pe.sendloader
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -21,21 +25,27 @@ import kotlin.concurrent.thread
 class MainActivity : Activity() {
     // 0 significa sin límite: la mejor que ofrezca la red
     private val calidades = listOf(0, 1080, 720, 480, 360)
-    private val formatos = listOf("mp4", "mkv", "webm")
+    private val formatos = listOf("mp4", "mkv", "webm", "mp3", "wav")
+    private val audios = listOf("mp3", "wav")
     private lateinit var enlace: EditText
+    private lateinit var nombre: EditText
     private lateinit var calidad: Spinner
     private lateinit var formato: Spinner
+    private lateinit var destino: Spinner
     private lateinit var barra: ProgressBar
     private lateinit var estado: TextView
     private lateinit var boton: Button
+    private lateinit var guardar: Button
     private lateinit var actualizar: Button
     private lateinit var sesion: Button
 
     private var tarea: String? = null
     @Volatile private var cancelada: String? = null
-    private var video: File? = null
+    private var archivos = emptyList<File>()
     private var visible = false
     private var compartirPendiente = false
+    /** Lo último que se pidió, para seguir tras iniciar sesión. */
+    private var paraCompartir = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,18 +71,30 @@ class MainActivity : Activity() {
             hint = "Pega o comparte un enlace"
             maxLines = 3
         }
+        nombre = EditText(this).apply {
+            hint = "Nombre (opcional)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 1
+        }
         calidad = selector("calidad", calidades.map { if (it == 0) "Máxima" else "${it}p" })
-        formato = selector("formato", listOf("MP4", "MKV", "WebM"))
+        formato = selector("formato", listOf("MP4", "MKV", "WebM", "MP3 (solo audio)", "WAV (solo audio)")) {
+            calidad.isEnabled = !esAudio()
+            ponerDestinos()
+        }
+        destino = selector("destino", destinos().map { it.titulo })
         barra = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
         }
         estado = TextView(this)
         boton = Button(this).apply { text = "Descargar y compartir" }
+        guardar = Button(this).apply { text = "Solo descargar" }
         actualizar = Button(this).apply { text = "Actualizar descargador" }
         sesion = Button(this)
 
-        listOf(cabecera, enlace, fila("Calidad", calidad), fila("Formato", formato), barra, estado, boton, actualizar, sesion).forEach { caja.addView(it) }
+        listOf(cabecera, enlace, nombre, fila("Formato", formato), fila("Calidad", calidad),
+            fila("Guardar en", destino), barra, estado, boton, guardar, actualizar, sesion)
+            .forEach { caja.addView(it) }
         setContentView(ScrollView(this).apply { addView(caja) })
 
         boton.setOnClickListener {
@@ -83,9 +105,10 @@ class MainActivity : Activity() {
                     YoutubeDL.getInstance().destroyProcessById(id)
                     mostrar("Cancelando...")
                 }
-                else -> descargar()
+                else -> descargar(compartir = true)
             }
         }
+        guardar.setOnClickListener { descargar(compartir = false) }
         actualizar.setOnClickListener { actualizarMotor() }
         sesion.setOnClickListener {
             if (SesionInstagram.abierta()) {
@@ -104,20 +127,38 @@ class MainActivity : Activity() {
     }
 
     /** Lista desplegable que recuerda la última opción. La primera es la predeterminada. */
-    private fun selector(clave: String, opciones: List<String>): Spinner {
+    private fun selector(clave: String, opciones: List<String>, alElegir: () -> Unit = {}): Spinner {
         val prefs = getPreferences(MODE_PRIVATE)
         return Spinner(this).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, opciones).apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
+            adapter = lista(opciones)
             setSelection(prefs.getInt(clave, 0).coerceIn(opciones.indices))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, posicion: Int, id: Long) {
                     prefs.edit().putInt(clave, posicion).apply()
+                    alElegir()
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
+    }
+
+    private fun lista(opciones: List<String>) =
+        ArrayAdapter(this, android.R.layout.simple_spinner_item, opciones).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+    private fun esAudio() = formatos[formato.selectedItemPosition] in audios
+
+    private fun destinos() =
+        listOf(Coleccion.DESCARGAS, if (esAudio()) Coleccion.MUSICA else Coleccion.GALERIA)
+
+    /** La segunda carpeta depende del formato: Galería para video, Música para audio. */
+    private fun ponerDestinos() {
+        val titulos = destinos().map { it.titulo }
+        if (destino.getItemAtPosition(1) == titulos[1]) return
+        val elegido = destino.selectedItemPosition
+        destino.adapter = lista(titulos)
+        destino.setSelection(elegido)
     }
 
     private fun fila(titulo: String, control: View) = LinearLayout(this).apply {
@@ -140,8 +181,14 @@ class MainActivity : Activity() {
     override fun onActivityResult(pedido: Int, resultado: Int, datos: Intent?) {
         if (pedido != PEDIR_SESION || resultado != RESULT_OK) return
         val url = extraerUrl(enlace.text.toString())
-        if (tarea == null && url != null && esInstagram(url)) descargar()
+        if (tarea == null && url != null && esInstagram(url)) descargar(paraCompartir)
         else mostrar("Sesión de Instagram iniciada.")
+    }
+
+    override fun onRequestPermissionsResult(pedido: Int, permisos: Array<out String>, respuestas: IntArray) {
+        if (pedido != PEDIR_PERMISO) return
+        if (respuestas.firstOrNull() == PackageManager.PERMISSION_GRANTED) descargar(compartir = false)
+        else mostrar("Sin ese permiso no puedo guardar el archivo en tu teléfono.")
     }
 
     private fun esInstagram(url: String) =
@@ -161,19 +208,29 @@ class MainActivity : Activity() {
         return cambio == YoutubeDL.UpdateStatus.DONE
     }
 
-    private fun descargar() {
+    private fun descargar(compartir: Boolean) {
         val url = extraerUrl(enlace.text.toString())
         if (url == null) {
             mostrar("No encuentro un enlace válido.")
             return
         }
+        // Hasta Android 9 hace falta permiso para escribir en las carpetas públicas
+        if (!compartir && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), PEDIR_PERMISO)
+            return
+        }
+        paraCompartir = compartir
+        val coleccion = if (compartir) null else destinos()[destino.selectedItemPosition]
+        val elegido = nombreLimpio(nombre.text.toString())
         val limite = calidades[calidad.selectedItemPosition]
         val tipo = formatos[formato.selectedItemPosition]
         val id = UUID.randomUUID().toString()
         tarea = id
-        video = null
+        archivos = emptyList()
         compartirPendiente = false
         boton.text = "Cancelar"
+        guardar.isEnabled = false
         actualizar.isEnabled = false
         sesion.isEnabled = false
         barra.visibility = View.VISIBLE
@@ -195,12 +252,17 @@ class MainActivity : Activity() {
                 raiz.listFiles()?.filter { it.lastModified() < ayer }?.forEach { it.deleteRecursively() }
                 val carpeta = File(raiz, id).apply { mkdirs() }
 
-                val pedido = YoutubeDLRequest(url).apply {
+                val pedido = YoutubeDLRequest(resolverEnlace(url, SesionInstagram.navegador(applicationContext))).apply {
                     addOption("--no-playlist")
                     addOption("--no-mtime")
                     addOption("-N", "4")
                     val res = if (limite == 0) "res" else "res:$limite"
-                    if (tipo == "webm") {
+                    if (tipo in audios) {
+                        addOption("-f", "ba/b")
+                        addOption("-x")
+                        addOption("--audio-format", tipo)
+                        addOption("--audio-quality", "0")
+                    } else if (tipo == "webm") {
                         // WebM no admite H.264: si la red no ofrece WebM, se entrega MP4
                         addOption("-f", "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b")
                         addOption("-S", "$res,fps")
@@ -217,14 +279,15 @@ class MainActivity : Activity() {
                         addOption("--cookies", cookies.absolutePath)
                         addOption("--user-agent", SesionInstagram.navegador(applicationContext))
                     }
-                    addOption("-o", "${carpeta.absolutePath}/video_%(id).50s.%(ext)s")
+                    addOption("-o", "${carpeta.absolutePath}/${if (tipo in audios) "audio" else "video"}_%(id).50s.%(ext)s")
                 }
                 fun ejecutar() = YoutubeDL.getInstance().execute(pedido, id) { avance, _, _ ->
                     runOnUiThread {
                         if (tarea == id && avance >= 0) {
                             barra.isIndeterminate = false
                             barra.progress = avance.toInt()
-                            mostrar("Descargando ${avance.toInt()}%")
+                            mostrar(if (avance >= 100 && tipo in audios) "Convirtiendo a ${tipo.uppercase()}..."
+                                else "Descargando ${avance.toInt()}%")
                         }
                     }
                 }
@@ -237,26 +300,49 @@ class MainActivity : Activity() {
                     check(cancelada != id)
                     ejecutar()
                 }
-                carpeta.listFiles()?.filter { it.extension in formatos }?.maxByOrNull { it.length() }
-                    ?: error("No se generó ningún video.")
+                // Una publicación puede traer varios videos
+                val listos = carpeta.listFiles().orEmpty().sortedBy { it.lastModified() }
+                    .filter { it.extension in formatos && (it.extension in audios) == (tipo in audios) }
+                    .ifEmpty { error("No se generó ningún archivo.") }
+                    .mapIndexed { i, f -> renombrar(f, elegido, i) }
+                check(cancelada != id)
+                if (coleccion != null) listos.forEach { guardar(applicationContext, it, coleccion) }
+                listos
             }
             cookies.delete()
-            runOnUiThread { terminar(resultado, tipo, id, instagram) }
+            runOnUiThread { terminar(resultado, tipo, id, instagram, coleccion) }
         }
     }
 
-    private fun terminar(resultado: Result<File>, tipo: String, id: String, instagram: Boolean) {
+    private fun renombrar(archivo: File, elegido: String, posicion: Int): File {
+        if (elegido.isEmpty()) return archivo
+        val sufijo = if (posicion == 0) "" else " (${posicion + 1})"
+        val nuevo = File(archivo.parentFile, "$elegido$sufijo.${archivo.extension}")
+        return if (archivo.renameTo(nuevo)) nuevo else archivo
+    }
+
+    private fun terminar(resultado: Result<List<File>>, tipo: String, id: String, instagram: Boolean, coleccion: Coleccion?) {
         tarea = null
         barra.visibility = View.GONE
+        guardar.isEnabled = true
         actualizar.isEnabled = true
         sesion.isEnabled = true
         boton.text = "Descargar y compartir"
-        resultado.onSuccess {
-            video = it
-            val aviso = if (it.extension == tipo) ""
-                else " Esta red no ofrece ${tipo.uppercase()}, así que se guardó en ${it.extension.uppercase()}."
-            mostrar("Listo (${it.length() / 1_000_000} MB).$aviso")
-            if (visible) compartir() else compartirPendiente = true
+        resultado.onSuccess { listos ->
+            val extension = listos.first().extension
+            val peso = "${listos.sumOf { it.length() } / 1_000_000} MB"
+            val aviso = if (extension == tipo) ""
+                else " Esta red no ofrece ${tipo.uppercase()}, así que quedó en ${extension.uppercase()}."
+            nombre.setText("")
+            if (coleccion != null) {
+                listos.first().parentFile?.deleteRecursively()
+                mostrar("Guardado en ${coleccion.titulo} ($peso).$aviso")
+                Toast.makeText(applicationContext, "Guardado en ${coleccion.titulo}", Toast.LENGTH_SHORT).show()
+            } else {
+                archivos = listos
+                mostrar("Listo ($peso).$aviso")
+                if (visible) compartir() else compartirPendiente = true
+            }
         }.onFailure {
             val error = it.message.orEmpty()
             if (cancelada == id || it is YoutubeDL.CanceledException) mostrar("Cancelado.")
@@ -265,24 +351,28 @@ class MainActivity : Activity() {
     }
 
     private fun compartir() {
-        val archivo = video ?: return
         compartirPendiente = false
-        val uri = FileProvider.getUriForFile(this, "$packageName.archivos", archivo)
-        val envio = Intent(Intent.ACTION_SEND).apply {
-            type = when (archivo.extension) {
-                "mkv" -> "video/x-matroska"
-                "webm" -> "video/webm"
-                else -> "video/mp4"
+        val uris = archivos.map { FileProvider.getUriForFile(this, "$packageName.archivos", it) }
+        if (uris.isEmpty()) return
+        val envio = Intent().apply {
+            type = tipoMime(archivos.first().extension)
+            if (uris.size == 1) {
+                action = Intent.ACTION_SEND
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+            } else {
+                action = Intent.ACTION_SEND_MULTIPLE
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
             }
-            putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newRawUri(archivo.name, uri)
+            clipData = ClipData.newRawUri(archivos.first().name, uris.first())
+                .apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(envio, "Enviar video"))
+        startActivity(Intent.createChooser(envio, "Enviar"))
     }
 
     private fun actualizarMotor() {
         boton.isEnabled = false
+        guardar.isEnabled = false
         actualizar.isEnabled = false
         sesion.isEnabled = false
         mostrar("Actualizando...")
@@ -293,6 +383,7 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 boton.isEnabled = true
+                guardar.isEnabled = true
                 actualizar.isEnabled = true
                 sesion.isEnabled = true
                 if (resultado.isSuccess) mostrar("Descargador al día.")
@@ -322,5 +413,6 @@ class MainActivity : Activity() {
 
     private companion object {
         const val PEDIR_SESION = 1
+        const val PEDIR_PERMISO = 2
     }
 }
